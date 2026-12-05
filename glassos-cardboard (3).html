@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>GlassOS for Cardboard</title>
+<style>
+html,body{margin:0;height:100%;background:#050810;overflow:hidden;touch-action:none;font-family:-apple-system,system-ui,sans-serif;color:#fff}
+canvas{display:block}
+#ov{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:env(safe-area-inset-top,0px) 24px env(safe-area-inset-bottom,0px);text-align:center;background:radial-gradient(circle at 50% 30%,#1b2a55,#050810);z-index:5}
+h1{font-weight:600;margin:0;font-size:28px}
+p{margin:0;max-width:420px;opacity:.75;line-height:1.4;font-size:15px}
+button{font:inherit;font-size:17px;padding:14px 26px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.14);color:#fff}
+</style></head><body>
+<div id="ov">
+<h1>GlassOS</h1>
+<p>Tap Enter VR, turn your phone sideways, and slide it into your Cardboard. Look at a button for about a second to click it, or press the Cardboard button.</p>
+<button id="b1">Enter VR (Cardboard)</button>
+<button id="b2">Preview (single view)</button>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const T=THREE,D=Math.PI/180;
+const renderer=new T.WebGLRenderer({antialias:true});
+renderer.autoClear=false;renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+document.body.appendChild(renderer.domElement);
+const scene=new T.Scene(),camera=new T.PerspectiveCamera(70,1,.05,100);
+scene.add(camera);
+const stereo=new T.StereoCamera();stereo.eyeSep=.064;
+let useStereo=true,passOn=false,started=false;
+function resize(){renderer.setSize(innerWidth,innerHeight)}
+addEventListener('resize',resize);resize();
+
+/* background + stars */
+const bg=(()=>{const cv=document.createElement('canvas');cv.width=4;cv.height=256;const c=cv.getContext('2d');
+const g=c.createLinearGradient(0,0,0,256);g.addColorStop(0,'#0a1230');g.addColorStop(.5,'#2a3f8f');g.addColorStop(1,'#0a0f20');
+c.fillStyle=g;c.fillRect(0,0,4,256);
+const m=new T.Mesh(new T.SphereGeometry(50,32,16),new T.MeshBasicMaterial({map:new T.CanvasTexture(cv),side:T.BackSide,depthWrite:false}));
+scene.add(m);return m})();
+{const p=[];for(let i=0;i<500;i++){const u=Math.random()*2-1,t=Math.random()*6.283,r=Math.sqrt(1-u*u)*30;p.push(Math.cos(t)*r,u*30,Math.sin(t)*r)}
+const g=new T.BufferGeometry();g.setAttribute('position',new T.Float32BufferAttribute(p,3));
+scene.add(new T.Points(g,new T.PointsMaterial({color:0xffffff,size:.12,sizeAttenuation:true})))}
+
+/* canvas-textured meshes */
+function rr(c,x,y,w,h,r){c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath()}
+function cm(w,h,sw,sh,draw){const cv=document.createElement('canvas');cv.width=w;cv.height=h;const c=cv.getContext('2d');
+const tex=new T.CanvasTexture(cv);tex.anisotropy=4;
+const m=new T.Mesh(new T.PlaneGeometry(sw,sh),new T.MeshBasicMaterial({map:tex,transparent:true,depthWrite:false}));
+m.userData.redraw=()=>{c.clearRect(0,0,w,h);draw(c,w,h);tex.needsUpdate=true};m.userData.redraw();return m}
+function panel(c,w,h){rr(c,4,4,w-8,h-8,60);c.fillStyle='rgba(10,15,35,.5)';c.fill();
+const g=c.createLinearGradient(0,0,w,h);g.addColorStop(0,'rgba(255,255,255,.24)');g.addColorStop(1,'rgba(255,255,255,.08)');
+c.fillStyle=g;c.fill();c.strokeStyle='rgba(255,255,255,.5)';c.lineWidth=4;c.stroke()}
+
+/* passthrough camera */
+const vid=document.createElement('video');vid.playsInline=true;vid.muted=true;vid.setAttribute('playsinline','');
+let pass=null,passNote='';
+async function setPass(on){
+ if(on){try{
+  if(!vid.srcObject){vid.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});await vid.play();
+   pass=new T.Mesh(new T.PlaneGeometry(36,20.25),new T.MeshBasicMaterial({map:new T.VideoTexture(vid),depthTest:false,depthWrite:false}));
+   pass.position.z=-12;pass.renderOrder=-10;camera.add(pass)}
+  passOn=true;passNote=''}catch(e){passOn=false;passNote=' (unavailable)'}}
+ else passOn=false;
+ if(pass)pass.visible=passOn;bg.visible=!passOn;refreshSettings()}
+
+/* head tracking */
+const up=new T.Vector3(0,1,0),zee=new T.Vector3(0,0,1),eu=new T.Euler(),q0=new T.Quaternion(),q1=new T.Quaternion(-Math.sqrt(.5),0,0,Math.sqrt(.5));
+const devQ=new T.Quaternion(),yawOff=new T.Quaternion();let gyroOk=false,centered=false,dYaw=0,dPitch=0;
+function recenter(){eu.setFromQuaternion(devQ,'YXZ');yawOff.setFromAxisAngle(up,-eu.y);dYaw=0;dPitch=0}
+addEventListener('deviceorientation',e=>{if(e.alpha==null)return;gyroOk=true;
+ const o=(screen.orientation?screen.orientation.angle:(window.orientation||0))*D;
+ eu.set(e.beta*D,e.alpha*D,-e.gamma*D,'YXZ');devQ.setFromEuler(eu);devQ.multiply(q1);devQ.multiply(q0.setFromAxisAngle(zee,-o));
+ if(!centered){recenter();centered=true}});
+
+/* gaze cursor */
+const clickables=[],ray=new T.Raycaster(),ctr=new T.Vector2(0,0);let hov=null,dwell=0,lastP=-1;
+const rm=(o,s)=>new T.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:o,depthTest:false,depthWrite:false,side:T.DoubleSide});
+const dot=new T.Mesh(new T.CircleGeometry(.008,16),rm(.95)),ringBase=new T.Mesh(new T.RingGeometry(.03,.034,48),rm(.3)),prog=new T.Mesh(new T.RingGeometry(.03,.038,48),rm(1));
+[dot,ringBase,prog].forEach(m=>{m.position.z=-2;m.renderOrder=999;camera.add(m)});prog.visible=false;
+function setProg(p){p=Math.round(p*40)/40;if(p===lastP)return;lastP=p;prog.visible=p>0;if(p>0){prog.geometry.dispose();prog.geometry=new T.RingGeometry(.03,.038,48,1,Math.PI/2-p*6.2832,p*6.2832)}}
+function gaze(dt){ray.setFromCamera(ctr,camera);const h=ray.intersectObjects(clickables,false)[0],o=h?h.object:null;
+ if(o!==hov){hov=o;dwell=0}else if(o){dwell+=dt;if(dwell>=1.2){dwell=-.8;o.userData.onClick()}}
+ setProg(hov&&dwell>0?dwell/1.2:0);
+ clickables.forEach(c=>{const s=c===hov?1.1:1;c.scale.x+=(s-c.scale.x)*.2;c.scale.y=c.scale.x})}
+
+/* windows */
+const wins={};
+function closeWin(n){const w=wins[n];if(!w)return;w.traverse(o=>{const i=clickables.indexOf(o);if(i>=0)clickables.splice(i,1)});scene.remove(w);delete wins[n]}
+function btn(label,y,fn,wd=1.4){const b=cm(560,88,wd,.22,(c,w,h)=>{rr(c,4,4,w-8,h-8,44);c.fillStyle='rgba(255,255,255,.2)';c.fill();c.strokeStyle='rgba(255,255,255,.4)';c.lineWidth=3;c.stroke();
+ c.fillStyle='#fff';c.font='600 34px sans-serif';c.textAlign='center';c.textBaseline='middle';c.fillText(typeof label==='function'?label():label,w/2,h/2+2)});
+ b.position.set(0,y,.01);b.userData.onClick=()=>{fn();b.userData.redraw()};clickables.push(b);return b}
+function openWin(n,draw,kids,live){closeWin(n);const W=1.8,H=1.2;
+ const w=cm(900,600,W,H,(c,pw,ph)=>{panel(c,pw,ph);c.fillStyle='#fff';c.font='600 44px sans-serif';c.textAlign='left';c.textBaseline='alphabetic';c.fillText(n,48,86);draw(c,pw,ph)});
+ w.userData.live=live;
+ const x=cm(120,120,.22,.22,c=>{c.fillStyle='rgba(255,255,255,.25)';c.beginPath();c.arc(60,60,52,0,7);c.fill();c.fillStyle='#fff';c.font='54px sans-serif';c.textAlign='center';c.textBaseline='middle';c.fillText('✕',60,64)});
+ x.position.set(W/2-.2,H/2-.17,.01);x.userData.onClick=()=>closeWin(n);clickables.push(x);w.add(x);
+ if(kids)kids(w).forEach(k=>{w.add(k)});
+ const d=new T.Vector3();camera.getWorldDirection(d);d.y=0;d.normalize();
+ w.position.copy(d.multiplyScalar(2.4));w.position.y=.35;w.lookAt(0,.35,0);scene.add(w);wins[n]=w}
+function refreshSettings(){const w=wins.Settings;if(w)w.children.forEach(k=>k.userData.redraw&&k.userData.redraw())}
+
+const apps=[
+ {n:'Clock',e:'🕐',f:()=>openWin('Clock',(c,w,h)=>{const d=new Date();c.textAlign='center';c.font='bold 170px sans-serif';
+  c.fillText(d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),w/2,360);c.font='42px sans-serif';c.globalAlpha=.75;
+  c.fillText(d.toLocaleDateString([],{weekday:'long',month:'long',day:'numeric'}),w/2,450);c.globalAlpha=1},null,true)},
+ {n:'Notes',e:'📝',f:()=>openWin('Notes',(c)=>{c.font='36px sans-serif';c.textAlign='left';
+  ['Welcome to GlassOS.','','• Look at a button for about a second to click.','• Or press the Cardboard button.','• Open Settings to turn the camera view on.','• Icons live in the dock below you.'].forEach((t,i)=>c.fillText(t,48,170+i*62))})},
+ {n:'Camera',e:'📷',f:()=>setPass(!passOn)},
+ {n:'Settings',e:'⚙️',f:()=>openWin('Settings',()=>{},w=>[
+  btn(()=>'Camera view: '+(passOn?'ON':'OFF')+passNote,.12,()=>setPass(!passOn)),
+  btn(()=>'Stereo split: '+(useStereo?'ON':'OFF'),-.14,()=>{useStereo=!useStereo}),
+  btn('Recenter view',-.4,recenter)])},
+ {n:'Recenter',e:'🎯',f:recenter}
+];
+apps.forEach((a,i)=>{const ang=(i-2)*26*D,r=2.7;
+ const m=cm(256,300,.6,.7,(c)=>{c.fillStyle='rgba(10,15,35,.55)';c.beginPath();c.arc(128,128,112,0,7);c.fill();c.fillStyle='rgba(255,255,255,.16)';c.fill();
+  c.strokeStyle='rgba(255,255,255,.45)';c.lineWidth=5;c.stroke();c.font='110px sans-serif';c.textAlign='center';c.textBaseline='middle';c.fillText(a.e,128,136);
+  c.font='600 34px sans-serif';c.fillStyle='#fff';c.fillText(a.n,128,272)});
+ m.position.set(Math.sin(ang)*r,-.95,-Math.cos(ang)*r);m.lookAt(0,-.95,0);m.userData.onClick=a.f;clickables.push(m);scene.add(m)});
+
+/* input */
+const cvs=renderer.domElement;let down=null;
+cvs.addEventListener('pointerdown',e=>{down={x:e.clientX,y:e.clientY,m:0}});
+cvs.addEventListener('pointermove',e=>{if(!down)return;const dx=e.clientX-down.x,dy=e.clientY-down.y;down.x=e.clientX;down.y=e.clientY;down.m+=Math.abs(dx)+Math.abs(dy);
+ if(!gyroOk){dYaw+=dx*.005;dPitch=Math.max(-1.3,Math.min(1.3,dPitch+dy*.005))}});
+cvs.addEventListener('pointerup',()=>{if(down&&down.m<8&&hov)hov.userData.onClick();down=null});
+
+/* loop */
+const clock=new T.Clock();let lastSec=-1;
+renderer.setAnimationLoop(()=>{
+ const dt=Math.min(clock.getDelta(),.1);
+ if(gyroOk)camera.quaternion.copy(yawOff).multiply(devQ);else{eu.set(-dPitch,dYaw,0,'YXZ');camera.quaternion.setFromEuler(eu)}
+ camera.updateMatrixWorld();
+ if(started)gaze(dt);
+ const s=Math.floor(Date.now()/1000);if(s!==lastSec){lastSec=s;Object.values(wins).forEach(w=>w.userData.live&&w.userData.redraw())}
+ const w=innerWidth,h=innerHeight;renderer.clear();
+ if(useStereo){camera.aspect=(w/2)/h;camera.updateProjectionMatrix();stereo.update(camera);renderer.setScissorTest(true);
+  renderer.setViewport(0,0,w/2,h);renderer.setScissor(0,0,w/2,h);renderer.render(scene,stereo.cameraL);
+  renderer.setViewport(w/2,0,w/2,h);renderer.setScissor(w/2,0,w/2,h);renderer.render(scene,stereo.cameraR)}
+ else{camera.aspect=w/h;camera.updateProjectionMatrix();renderer.setScissorTest(false);renderer.setViewport(0,0,w,h);renderer.render(scene,camera)}
+});
+
+/* start */
+async function start(vr){
+ const jobs=[];
+ try{if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission)jobs.push(DeviceOrientationEvent.requestPermission())}catch(e){}
+ if(vr){try{jobs.push(document.documentElement.requestFullscreen({navigationUI:'hide'}).catch(()=>{}))}catch(e){}}
+ let perm='';for(const j of jobs){try{if(await j==='denied')perm='denied'}catch(e){perm='denied'}}
+ if(!start.warned)for(let i=0;i<15&&!gyroOk;i++)await new Promise(r=>setTimeout(r,100));
+ if(!gyroOk&&!start.warned){start.warned=1;const p=document.querySelector('#ov p');p.style.opacity=1;p.style.color='#ffb4b4';
+  p.textContent=perm==='denied'?'Motion access was denied. Fully close and reopen this page, then tap Allow when asked.':'No motion data from this browser. Open the page from an https link in Chrome (Android) or Safari (iPhone), not inside another app. Tap the button again to continue without head tracking.';return}
+ if(vr){try{await screen.orientation.lock('landscape')}catch(e){}}
+ useStereo=vr;document.getElementById('ov').style.display='none';started=true;
+ if(centered)recenter();apps[1].f()}
+b1.onclick=()=>start(true);b2.onclick=()=>start(false);
+</script></body></html>
